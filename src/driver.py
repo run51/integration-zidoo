@@ -99,6 +99,8 @@ async def on_exit_standby() -> None:
     for device in _configured_devices.values():
         # start background task
         await _LOOP.create_task(device.update())
+        # update() starts the polling only when it has to reconnect: make sure it runs (or replace a stuck one)
+        await device.start_polling()
 
 
 @api.listens_to(ucapi.Events.SUBSCRIBE_ENTITIES)

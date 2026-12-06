@@ -71,6 +71,8 @@ SCAN_INTERVAL_RAPID = timedelta(seconds=1)
 CONNECTION_RETRIES = 10
 CONNECT_LOCK_TIMEOUT = 20
 REFRESH_INTERVAL = 10
+# A polling task that has not completed a round for this long is considered stuck and is replaced
+POLL_STALE_S = 3 * REFRESH_INTERVAL + 30
 MEDIA_STATUS_GRACE = timedelta(seconds=60)
 ERROR_OS_WAIT = 0.5
 THUMBNAIL_WIDTH = 300
@@ -404,6 +406,7 @@ class ZidooClient:
         self._connect_lock = Lock()
         self._connect_lock_time: float = 0
         self._update_task: Task | None = None
+        self._last_poll: float = 0.0
         self._update_lock = Lock()
         self._media_image_url = None
         self._media_position_updated_at: datetime | None = None
@@ -953,10 +956,24 @@ class ZidooClient:
         self._session = None
 
     async def start_polling(self):
-        """Start polling task."""
-        if self._update_task is not None:
-            return
+        """Start polling task, or replace it when it ended or got stuck.
+
+        A task that ended with an exception, or that hangs, used to stay referenced: polling never started again
+        until the integration was restarted (commands still worked, the player showed no playback).
+        """
+        task = self._update_task
+        if task is not None:
+            if not task.done() and time.time() - self._last_poll < POLL_STALE_S:
+                return
+            if task.done():
+                _LOGGER.warning("Polling task for device %s had ended, restarting it", self.id)
+            else:
+                _LOGGER.warning(
+                    "Polling task for device %s stuck for %.0f s, restarting it", self.id, time.time() - self._last_poll
+                )
+                task.cancel()
         _LOGGER.debug("Start polling task for device %s", self.id)
+        self._last_poll = time.time()
         self._update_task = self._event_loop.create_task(self._background_update_task())
 
     async def stop_polling(self):
@@ -971,6 +988,7 @@ class ZidooClient:
     async def _background_update_task(self):
         self._reconnect_retry = 0
         while True:
+            self._last_poll = time.time()
             if not self._device_config.always_on:
                 if self.state == States.OFF:
                     self._reconnect_retry += 1
@@ -981,10 +999,21 @@ class ZidooClient:
                 elif self._reconnect_retry > 0:
                     self._reconnect_retry = 0
                     _LOGGER.debug("Device %s is on again", self.id)
-            await self.update()
+            try:
+                await asyncio.wait_for(self.update(), timeout=POLL_STALE_S)
+            except asyncio.CancelledError:
+                raise
+            except Exception as ex:  # pylint: disable=W0718
+                # Never let one failed round end the polling
+                _LOGGER.warning("Update of device %s failed: %s", self.id, ex)
+                try:
+                    self._update_lock.release()
+                except RuntimeError:
+                    pass
             await asyncio.sleep(REFRESH_INTERVAL)
 
-        self._update_task = None
+        if self._update_task is asyncio.current_task():
+            self._update_task = None
 
     def is_connected(self) -> bool:
         """Check connection status.
